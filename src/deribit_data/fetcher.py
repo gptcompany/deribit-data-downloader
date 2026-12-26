@@ -30,6 +30,24 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def next_page_start(trades: list[dict[str, Any]], start_ts: int) -> int:
+    """Start of the page after `trades`: the last instant again, never past it.
+
+    That instant may have more trades beyond the page, so callers drop the ids already seen.
+    The API has no finer cursor: `start_id` restarts from the first trade of its millisecond.
+
+    Raises:
+        RuntimeError: One millisecond filled the page, so the rest of it is unreachable.
+    """
+    last_ts = int(trades[-1]["timestamp"])
+    if last_ts <= start_ts:
+        raise RuntimeError(
+            f"Cannot paginate: {len(trades)} trades fill a page within one millisecond "
+            f"({start_ts}); raise the page size (API maximum 10000)"
+        )
+    return last_ts
+
+
 class DeribitFetcher:
     """Streaming fetcher for Deribit historical data.
 
@@ -177,11 +195,14 @@ class DeribitFetcher:
         iv = trade_data.get("iv")
         iv_decimal = iv / 100.0 if iv and iv > 0 else None
 
-        trade_id = str(trade_data.get("trade_id", trade_data.get("timestamp", "")))
+        # No substitute id: storage deduplicates on it and would merge distinct trades.
+        trade_id = trade_data.get("trade_id")
+        if not trade_id:
+            return None, "Missing trade_id"
 
         try:
             trade = OptionTrade(
-                trade_id=trade_id,
+                trade_id=str(trade_id),
                 instrument_id=instrument_name,
                 timestamp=datetime.fromtimestamp(trade_data["timestamp"] / 1000, tz=UTC),
                 price=float(trade_data["price"]),
@@ -216,7 +237,8 @@ class DeribitFetcher:
             currency: Currency (BTC, ETH).
             start_date: Start date (timezone.utc).
             end_date: End date (timezone.utc).
-            resume_from_ms: Resume from this timestamp (milliseconds).
+            resume_from_ms: Resume from this timestamp (milliseconds), included: its trades
+                are fetched again and storage merges them by trade_id.
             dead_letter_queue: Optional DLQ for failed trade parsing.
 
         Yields:
@@ -229,7 +251,7 @@ class DeribitFetcher:
 
         # Resume from checkpoint if provided
         if resume_from_ms and resume_from_ms > start_ts:
-            start_ts = resume_from_ms + 1
+            start_ts = resume_from_ms
             logger.info(f"Resuming from timestamp {resume_from_ms}")
 
         params: dict[str, Any] = {
@@ -244,6 +266,7 @@ class DeribitFetcher:
 
         page = 0
         batch: list[OptionTrade] = []
+        seen: set[str] = set()  # ids of the previous page's last instant, served again
         has_more = True
 
         while has_more:
@@ -258,6 +281,8 @@ class DeribitFetcher:
                 break
 
             for trade_data in trades_data:
+                if trade_data.get("trade_id") in seen:
+                    continue
                 trade, error = self._parse_trade(trade_data)
                 if trade:
                     batch.append(trade)
@@ -267,9 +292,14 @@ class DeribitFetcher:
                     )
 
             # Update pagination
-            if has_more and trades_data:
-                last_ts = trades_data[-1].get("timestamp", 0)
-                params["start_timestamp"] = last_ts + 1
+            if has_more:
+                last_ts = next_page_start(trades_data, params["start_timestamp"])
+                params["start_timestamp"] = last_ts
+                seen = {
+                    t["trade_id"]
+                    for t in trades_data
+                    if t["timestamp"] == last_ts and t.get("trade_id")
+                }
 
             page += 1
 
