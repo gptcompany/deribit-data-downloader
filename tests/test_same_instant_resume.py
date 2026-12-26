@@ -16,16 +16,16 @@ from deribit_data import cli
 from deribit_data.checkpoint import CheckpointManager
 from deribit_data.config import DeribitConfig
 from deribit_data.dead_letter import DeadLetterQueue
-from deribit_data.fetcher import DeribitFetcher
+from deribit_data.fetcher import DAY_MS, DeribitFetcher
 from deribit_data.storage import ParquetStorage
 
-DAY_MS = 86_400_000
 D2, D3, D4, D5 = (int(datetime(2024, 12, d, tzinfo=UTC).timestamp() * 1000) for d in (2, 3, 4, 5))
 T0 = D2 + 10 * 3_600_000
 NOW = D5 + 12 * 3_600_000  # what the CLI takes as the current time
 
-Page = tuple[list[Any], bool | None] | int  # an int is an HTTP error status
-Serve = Callable[..., list[tuple[int, int]]]
+Page = tuple[list[Any] | None, bool | None] | int  # an int is an HTTP error status
+Asked = list[tuple[int, int]]
+Serve = Callable[..., Asked]
 
 
 class _Clock(datetime):
@@ -40,7 +40,7 @@ def _raw(trade_id: str | None, timestamp: int) -> dict[str, Any]:
     return trade if trade_id is None else {**trade, "trade_id": trade_id}
 
 
-A, B, C = _raw("a", T0), _raw("b", T0), _raw("c", T0 + 1)
+A, B, C, NO_ID = _raw("a", T0), _raw("b", T0), _raw("c", T0 + 1), _raw(None, T0)
 # With pages of three, the first page ends between "c" and "d", which share a millisecond.
 SPLIT_INSTANT = [_raw(i, T0 + ms) for i, ms in (("a", 0), ("b", 1), ("c", 2), ("d", 2), ("e", 3))]
 
@@ -61,11 +61,9 @@ def cfg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DeribitConfig:
 def serve(respx_mock: respx.MockRouter) -> Serve:
     """Fake history API: answers `script` first, then `trades`; returns the ranges requested."""
 
-    def _serve(
-        trades: list[dict[str, Any]], page_size: int = 100, script: Iterable[Page] = ()
-    ) -> list[tuple[int, int]]:
+    def _serve(trades: list[Any], page_size: int = 100, script: Iterable[Page] = ()) -> Asked:
         scripted = list(script)
-        asked: list[tuple[int, int]] = []
+        asked: Asked = []
 
         def handler(request: httpx.Request) -> httpx.Response:
             query = request.url.params
@@ -121,7 +119,6 @@ def _checkpoint(cfg: DeribitConfig, save_ms: int | None = None) -> int | None:
 
 
 FULL, LAST_MS = ([A, B], True), ([_raw("a", D3 - 1), _raw("b", D3 - 1)], True)
-NO_ID = _raw(None, T0)
 REORDERED = dict(reversed(NO_ID.items()))  # the same row, with its keys in another order
 
 
@@ -129,16 +126,17 @@ REORDERED = dict(reversed(NO_ID.items()))  # the same row, with its keys in anot
     ("script", "error"),
     [
         ([([], True)], "empty page"),
-        ([([A], None)], "malformed page"),
-        ([(["x"], False)], "malformed page"),
-        ([([C, A], False)], "order or range"),
+        ([FULL, ([A], None)], "has_more True.*malformed page"),
+        ([(["x"], False)], "has_more False.*malformed page"),
+        ([([C, A], False)], "has_more False.*order or range"),
+        ([(None, True)], "has_more True.*malformed page"),
         ([([_raw("a", D2 - 1)], False)], "order or range"),
-        ([FULL, ([A, C], False)], "omits"),
+        ([FULL, ([A, C], False)], "2 distinct ids, has_more False.*omits"),
         ([([A], True), ([A], False)], "nothing new"),
         ([([A, NO_ID], True), ([A, REORDERED], False)], "nothing new"),
         ([FULL, FULL, ([A, B], False), ([], False)], "nothing new"),
         ([LAST_MS, LAST_MS, (LAST_MS[0], False)], "nothing new"),
-        ([FULL, FULL, ([A], False)], "omits"),
+        ([FULL, FULL, ([A], False)], "has_more False.*omits"),
         ([FULL, FULL, FULL], "one millisecond"),
         ([([_raw(str(i + n), T0 + i + n) for n in (0, 1)], True) for i in range(100)], "max_pages"),
         ([FULL, 500], "BTC 2024-12-02.*2 distinct ids, has_more True.*Max retries"),
@@ -154,8 +152,7 @@ def test_unclosed_day_is_unsaved(cfg: DeribitConfig, serve: Serve, script: Any, 
 def test_rows_without_id_do_not_stop_the_day(cfg: DeribitConfig, serve: Serve) -> None:
     """A page must repeat the ids already served; the rows without one go to the queue."""
     new, last = _raw(None, T0 + 1), _raw(None, T0 + 2)
-    pages = [([A, NO_ID], True), ([A, REORDERED, C, new], True), ([C, last], False)]
-    serve([], script=pages)
+    serve([], script=[([A, NO_ID], True), ([A, REORDERED, C, new], True), ([C, last], False)])
     assert _backfill(2, 3).exit_code == 0
     assert _saved(cfg) == {2: ["a", "c"]}
     queued = [f.raw_data for f in DeadLetterQueue(cfg.catalog_path).load_failures("BTC")]
@@ -222,8 +219,7 @@ def test_full_instant_continues_after_it(cfg: DeribitConfig, serve: Serve, probe
 @pytest.mark.parametrize("bad", [{"price": "bad"}, {"iv": "bad"}, {"instrument_name": 7}])
 def test_one_valid_copy_of_a_trade_is_kept(cfg: DeribitConfig, serve: Serve, bad: Any) -> None:
     _store(cfg, [A])
-    new_day = _raw("c", D3)
-    serve([A, {**B, **bad}, B, B, new_day, new_day])
+    serve([A, {**B, **bad}, B, B, _raw("c", D3), _raw("c", D3)])
     assert _sync() == 2
     assert _saved(cfg) == {2: ["a", "b"], 3: ["c"]}
     assert len(DeadLetterQueue(cfg.catalog_path).load_failures("BTC")) == 1
