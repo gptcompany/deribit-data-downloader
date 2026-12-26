@@ -328,8 +328,7 @@ class ParquetStorage:
         table = pq.read_table(file_path)
         if "trade_id" not in table.column_names or table["trade_id"].null_count:
             raise ValueError(
-                f"{currency} {file_path.name}: stored tail without trade_id, "
-                "stopped until the recovery verified in #14"
+                f"{currency} {file_path.name}: no trade_id, stopped until recovery verified in #14"
             )
         return frozenset(table["trade_id"].to_pylist())
 

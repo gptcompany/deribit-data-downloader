@@ -259,9 +259,8 @@ class DeribitFetcher:
             logger.info(f"Resuming from timestamp {resume_from_ms}")
 
         for day_ts in range(start_ts - start_ts % DAY_MS, end_ts + 1, DAY_MS):
-            day_end = min(day_ts + DAY_MS - 1, end_ts)
-            trades_data = self._read_window(currency, day_ts, day_end, stored_ids)
-            batch = self._accept(currency, trades_data, set(stored_ids), dead_letter_queue)
+            rows = self._read_window(currency, day_ts, min(day_ts + DAY_MS - 1, end_ts), stored_ids)
+            batch = self._accept(currency, rows, set(stored_ids), dead_letter_queue)
             stored_ids = frozenset()
             if batch:
                 yield batch
@@ -290,7 +289,7 @@ class DeribitFetcher:
         """
         day = f"{currency} {datetime.fromtimestamp(start_ts / 1000, tz=UTC):%Y-%m-%d}"
         trades_data: list[dict[str, Any]] = []
-        served: set[str] = set()  # trades already served at start_ts
+        edge: list[dict[str, Any]] = []  # rows of the last page at start_ts, served again
         has_more: bool | None = None
         owed = probing = False  # owed: after has_more true, a new trade must come
         try:
@@ -299,8 +298,9 @@ class DeribitFetcher:
                 match answer := self._read_page(currency, start_ts, upper):
                     case {"result": {"has_more": bool(received)}}:
                         has_more = received  # the error reports it for a refused page too
-                page = _trusted(answer, start_ts, upper, served)
-                if _ids(page) - served or any(t not in trades_data for t in page if not _ids([t])):
+                page = _trusted(answer, start_ts, upper, _ids(edge))
+                no_id = [t for t in page if not _ids([t])]  # equal rows are distinct trades
+                if _ids(page) - _ids(edge) or any(no_id.count(t) > edge.count(t) for t in no_id):
                     owed = False
                 trades_data += page
                 if has_more:
@@ -310,9 +310,9 @@ class DeribitFetcher:
                         raise RuntimeError(f"one millisecond ({start_ts}) fills a page")
                     last_ts = page[-1]["timestamp"]
                     owed, probing, start_ts = True, last_ts == start_ts, last_ts
-                    served = _ids([t for t in page if t["timestamp"] == last_ts])
+                    edge = [t for t in page if t["timestamp"] == last_ts]
                 elif probing and start_ts < end_ts:
-                    probing, start_ts, served = False, start_ts + 1, set()
+                    probing, start_ts, edge = False, start_ts + 1, []
                 elif owed:
                     raise RuntimeError("nothing new after has_more true")
                 elif missing := stored_ids - _ids(trades_data):
