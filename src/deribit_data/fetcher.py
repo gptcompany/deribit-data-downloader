@@ -33,9 +33,9 @@ logger = logging.getLogger(__name__)
 DAY_MS = 86_400_000
 
 
-def _key(trade_data: dict[str, Any]) -> str:
-    """Identity of a served trade: its id, or its whole content when it has none."""
-    return str(trade_data.get("trade_id") or trade_data)
+def _ids(trades_data: list[dict[str, Any]]) -> set[str]:
+    """Ids of the served trades; a row without one has no identity to check."""
+    return {str(t["trade_id"]) for t in trades_data if t.get("trade_id")}
 
 
 class DeribitFetcher:
@@ -274,7 +274,7 @@ class DeribitFetcher:
         instants = [start_ts, *(t.get("timestamp") for t in page), end_ts]
         if any(type(ts) is not int for ts in instants) or instants != sorted(instants):
             raise RuntimeError("timestamps not integer, or out of order or range")
-        if missing := served - {_key(t) for t in page}:
+        if missing := served - _ids(page):
             raise RuntimeError(f"page omits {len(missing)} trades already served at {start_ts}")
         return page, has_more
 
@@ -295,8 +295,9 @@ class DeribitFetcher:
             for _ in range(self.config.max_pages):
                 upper = start_ts if probing else end_ts
                 page, has_more = self._read_page(currency, start_ts, upper, served)
+                if _ids(page) - served or any(t not in trades_data for t in page if not _ids([t])):
+                    owed = False
                 trades_data += page
-                owed = owed and {_key(t) for t in page} <= served
                 if has_more:
                     if not page:
                         raise RuntimeError("empty page with has_more true")
@@ -304,22 +305,20 @@ class DeribitFetcher:
                         raise RuntimeError(f"one millisecond ({start_ts}) fills a page")
                     last_ts = page[-1]["timestamp"]
                     owed, probing, start_ts = True, last_ts == start_ts, last_ts
-                    served = {_key(t) for t in page if t["timestamp"] == last_ts}
+                    served = _ids([t for t in page if t["timestamp"] == last_ts])
                 elif probing and start_ts < end_ts:
                     probing, start_ts, served = False, start_ts + 1, set()
                 elif owed:
                     raise RuntimeError("nothing new after has_more true")
-                elif missing := stored_ids - {_key(t) for t in trades_data}:
+                elif missing := stored_ids - _ids(trades_data):
                     raise RuntimeError(f"{len(missing)} stored trades are not served")
                 else:
                     logger.info(f"{day}: closed, {len(trades_data)} rows served")
                     return trades_data
             raise RuntimeError(f"max_pages ({self.config.max_pages}) reached")
         except (RuntimeError, ValueError, httpx.HTTPError) as e:
-            ids = {_key(t) for t in trades_data if t.get("trade_id")}
-            raise RuntimeError(
-                f"{day}: not closed, not saved; {len(ids)} distinct ids, has_more {has_more}: {e}"
-            ) from e
+            state = f"{len(_ids(trades_data))} distinct ids, has_more {has_more}"
+            raise RuntimeError(f"{day}: not closed, not saved; {state}: {e}") from e
 
     def _accept(
         self,
@@ -331,7 +330,7 @@ class DeribitFetcher:
         """Valid trades not in `seen`, once each: a malformed copy does not hide a valid one."""
         batch: list[OptionTrade] = []
         for trade_data in trades_data:
-            if _key(trade_data) in seen:
+            if _ids([trade_data]) & seen:
                 continue
             trade, error = self._parse_trade(trade_data)
             if trade:
