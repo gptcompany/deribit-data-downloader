@@ -30,22 +30,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def next_page_start(trades: list[dict[str, Any]], start_ts: int) -> int:
-    """Start of the page after `trades`: the last instant again, never past it.
+DAY_MS = 86_400_000
 
-    That instant may have more trades beyond the page, so callers drop the ids already seen.
-    The API has no finer cursor: `start_id` restarts from the first trade of its millisecond.
 
-    Raises:
-        RuntimeError: One millisecond filled the page, so the rest of it is unreachable.
-    """
-    last_ts = int(trades[-1]["timestamp"])
-    if last_ts <= start_ts:
-        raise RuntimeError(
-            f"Cannot paginate: {len(trades)} trades fill a page within one millisecond "
-            f"({start_ts}); raise the page size (API maximum 10000)"
-        )
-    return last_ts
+def _key(trade_data: dict[str, Any]) -> str:
+    """Identity of a served trade: its id, or its whole content when it has none."""
+    return str(trade_data.get("trade_id") or trade_data)
 
 
 class DeribitFetcher:
@@ -187,13 +177,9 @@ class DeribitFetcher:
             Tuple of (trade, error). If trade is None, error contains the reason.
         """
         instrument_name = trade_data.get("instrument_name", "")
-        parsed = self._parse_instrument(instrument_name)
+        parsed = self._parse_instrument(str(instrument_name))
         if not parsed:
             return None, f"Invalid instrument format: {instrument_name}"
-
-        # IV may be None for some trades
-        iv = trade_data.get("iv")
-        iv_decimal = iv / 100.0 if iv and iv > 0 else None
 
         # No substitute id: storage deduplicates on it and would merge distinct trades.
         trade_id = trade_data.get("trade_id")
@@ -201,6 +187,9 @@ class DeribitFetcher:
             return None, "Missing trade_id"
 
         try:
+            # IV may be None for some trades
+            iv = trade_data.get("iv")
+            iv_decimal = iv / 100.0 if iv and iv > 0 else None
             trade = OptionTrade(
                 trade_id=str(trade_id),
                 instrument_id=instrument_name,
@@ -217,7 +206,7 @@ class DeribitFetcher:
                 mark_price=trade_data.get("mark_price"),
             )
             return trade, None
-        except (KeyError, ValueError, TypeError) as e:
+        except (KeyError, ValueError, TypeError, OverflowError) as e:
             return None, f"Parse error: {e}"
 
     def fetch_trades_streaming(
@@ -227,25 +216,24 @@ class DeribitFetcher:
         end_date: datetime,
         resume_from_ms: int | None = None,
         dead_letter_queue: DeadLetterQueue | None = None,
+        stored_ids: frozenset[str] = frozenset(),
     ) -> Generator[list[OptionTrade], None, None]:
         """Fetch trades as a generator (streaming).
 
-        Yields batches of trades instead of accumulating all in memory.
-        Each yield contains approximately flush_every_pages * batch_size trades.
+        Yields one UTC day at a time, once read to its end. A day that cannot be raises
+        RuntimeError and yields nothing: the next run reads it again from midnight.
 
         Args:
             currency: Currency (BTC, ETH).
-            start_date: Start date (timezone.utc).
-            end_date: End date (timezone.utc).
-            resume_from_ms: Resume from this timestamp (milliseconds), included: its trades
-                are fetched again and storage merges them by trade_id.
+            start_date: Start date (timezone.utc), read from its midnight.
+            end_date: End date (timezone.utc), instant included.
+            resume_from_ms: Resume from the midnight of this timestamp (milliseconds).
             dead_letter_queue: Optional DLQ for failed trade parsing.
+            stored_ids: Ids saved for the first day: they must be served and are not yielded.
 
         Yields:
             Batches of OptionTrade objects.
         """
-        url = f"{self.config.base_url}/get_last_trades_by_currency"
-
         start_ts = int(start_date.timestamp() * 1000)
         end_ts = int(end_date.timestamp() * 1000)
 
@@ -254,6 +242,19 @@ class DeribitFetcher:
             start_ts = resume_from_ms
             logger.info(f"Resuming from timestamp {resume_from_ms}")
 
+        for day_ts in range(start_ts - start_ts % DAY_MS, end_ts + 1, DAY_MS):
+            day_end = min(day_ts + DAY_MS - 1, end_ts)
+            trades_data = self._read_window(currency, day_ts, day_end, stored_ids)
+            batch = self._accept(currency, trades_data, set(stored_ids), dead_letter_queue)
+            stored_ids = frozenset()
+            if batch:
+                yield batch
+
+    def _read_page(
+        self, currency: str, start_ts: int, end_ts: int, served: set[str]
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """One trusted page and its `has_more`; it must repeat the trades in `served`."""
+        url = f"{self.config.base_url}/get_last_trades_by_currency"
         params: dict[str, Any] = {
             "currency": currency,
             "kind": "option",
@@ -264,63 +265,85 @@ class DeribitFetcher:
             "end_timestamp": end_ts,
         }
 
-        page = 0
+        match self._request_with_backoff(url, params):
+            case {"result": {"trades": list(page), "has_more": bool(has_more)}}:
+                if not all(isinstance(t, dict) for t in page):
+                    raise RuntimeError("malformed page: a trade is not an object")
+            case _:
+                raise RuntimeError("malformed page: trades or has_more missing")
+        instants = [start_ts, *(t.get("timestamp") for t in page), end_ts]
+        if any(type(ts) is not int for ts in instants) or instants != sorted(instants):
+            raise RuntimeError("timestamps not integer, or out of order or range")
+        if missing := served - {_key(t) for t in page}:
+            raise RuntimeError(f"page omits {len(missing)} trades already served at {start_ts}")
+        return page, has_more
+
+    def _read_window(
+        self, currency: str, start_ts: int, end_ts: int, stored_ids: frozenset[str]
+    ) -> list[dict[str, Any]]:
+        """All the trades served in a window, repeated copies included, or RuntimeError.
+
+        Each page restarts from the last instant, included: it may have more trades. When one
+        instant fills the page, a probe of that instant alone must prove it complete.
+        """
+        day = f"{currency} {datetime.fromtimestamp(start_ts / 1000, tz=UTC):%Y-%m-%d}"
+        trades_data: list[dict[str, Any]] = []
+        served: set[str] = set()  # trades already served at start_ts
+        has_more: bool | None = None
+        owed = probing = False  # owed: after has_more true, a new trade must come
+        try:
+            for _ in range(self.config.max_pages):
+                upper = start_ts if probing else end_ts
+                page, has_more = self._read_page(currency, start_ts, upper, served)
+                trades_data += page
+                owed = owed and {_key(t) for t in page} <= served
+                if has_more:
+                    if not page:
+                        raise RuntimeError("empty page with has_more true")
+                    if probing:
+                        raise RuntimeError(f"one millisecond ({start_ts}) fills a page")
+                    last_ts = page[-1]["timestamp"]
+                    owed, probing, start_ts = True, last_ts == start_ts, last_ts
+                    served = {_key(t) for t in page if t["timestamp"] == last_ts}
+                elif probing and start_ts < end_ts:
+                    probing, start_ts, served = False, start_ts + 1, set()
+                elif owed:
+                    raise RuntimeError("nothing new after has_more true")
+                elif missing := stored_ids - {_key(t) for t in trades_data}:
+                    raise RuntimeError(f"{len(missing)} stored trades are not served")
+                else:
+                    logger.info(f"{day}: closed, {len(trades_data)} rows served")
+                    return trades_data
+            raise RuntimeError(f"max_pages ({self.config.max_pages}) reached")
+        except (RuntimeError, ValueError, httpx.HTTPError) as e:
+            ids = {_key(t) for t in trades_data if t.get("trade_id")}
+            raise RuntimeError(
+                f"{day}: not closed, not saved; {len(ids)} distinct ids, has_more {has_more}: {e}"
+            ) from e
+
+    def _accept(
+        self,
+        currency: str,
+        trades_data: list[dict[str, Any]],
+        seen: set[str],
+        dead_letter_queue: DeadLetterQueue | None,
+    ) -> list[OptionTrade]:
+        """Valid trades not in `seen`, once each: a malformed copy does not hide a valid one."""
         batch: list[OptionTrade] = []
-        seen: set[str] = set()  # ids of the previous page's last instant, served again
-        has_more = True
-
-        while has_more:
-            logger.debug(f"Fetching page {page}")
-
-            response = self._request_with_backoff(url, params)
-            result = response.get("result", {})
-            trades_data = result.get("trades", [])
-            has_more = result.get("has_more", False)
-
-            if not trades_data:
-                break
-
-            for trade_data in trades_data:
-                if trade_data.get("trade_id") in seen:
-                    continue
-                trade, error = self._parse_trade(trade_data)
-                if trade:
-                    batch.append(trade)
-                elif error and dead_letter_queue:
-                    dead_letter_queue.add(
-                        FailedTrade(raw_data=trade_data, error=error, currency=currency)
-                    )
-
-            # Update pagination
-            if has_more:
-                last_ts = next_page_start(trades_data, params["start_timestamp"])
-                params["start_timestamp"] = last_ts
-                seen = {
-                    t["trade_id"]
-                    for t in trades_data
-                    if t["timestamp"] == last_ts and t.get("trade_id")
-                }
-
-            page += 1
-
-            # Yield batch every N pages
-            if page % self.config.flush_every_pages == 0 and batch:
-                logger.info(
-                    f"Page {page}: yielding {len(batch)} trades "
-                    f"(last: {batch[-1].timestamp.isoformat()})"
+        for trade_data in trades_data:
+            if _key(trade_data) in seen:
+                continue
+            trade, error = self._parse_trade(trade_data)
+            if trade:
+                batch.append(trade)
+                seen.add(trade.trade_id)
+            elif error and dead_letter_queue:
+                dead_letter_queue.add(
+                    FailedTrade(raw_data=trade_data, error=error, currency=currency)
                 )
-                yield batch
-                batch = []
-
-            # Safety limit
-            if page > self.config.max_pages:
-                logger.warning(f"Reached page limit ({self.config.max_pages})")
-                break
-
-        # Yield remaining trades
-        if batch:
-            logger.info(f"Final batch: {len(batch)} trades")
-            yield batch
+            else:
+                logger.warning(f"Discarded {currency} trade: {error} ({trade_data})")
+        return batch
 
     def fetch_dvol(
         self,
