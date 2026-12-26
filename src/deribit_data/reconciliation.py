@@ -12,7 +12,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import httpx
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
+
+from deribit_data.fetcher import next_page_start
 
 if TYPE_CHECKING:
     from deribit_data.config import DeribitConfig
@@ -135,7 +138,7 @@ class DataReconciler:
         }
 
         try:
-            total_count = 0
+            trade_ids: set[str] = set()  # pages overlap on their boundary instant
             page = 0
             max_pages = 1000  # Safety limit for reconciliation
 
@@ -148,32 +151,34 @@ class DataReconciler:
                 trades = result.get("trades", [])
                 has_more = result.get("has_more", False)
 
-                total_count += len(trades)
+                trade_ids.update(t["trade_id"] for t in trades)
 
                 if not has_more or not trades:
                     break
 
                 # Update for next page
-                last_ts = trades[-1].get("timestamp", 0)
-                params["start_timestamp"] = last_ts + 1
+                start_ts = next_page_start(trades, start_ts)
+                params["start_timestamp"] = start_ts
                 page += 1
 
-            return total_count
+            return len(trade_ids)
 
         except Exception as e:
             logger.warning(f"API error for {currency} {start_date.date()}: {e}")
             return None
 
     def _get_local_trade_count(self, currency: str, date: datetime) -> int:
-        """Get trade count from local parquet file."""
+        """Get distinct trade count from local parquet file (rows, if it has no trade_id: #14)."""
         file_path = self.catalog_path / currency / "trades" / f"{date.strftime('%Y-%m-%d')}.parquet"
 
         if not file_path.exists():
             return 0
 
         try:
-            metadata = pq.read_metadata(file_path)
-            return int(metadata.num_rows)
+            if "trade_id" not in pq.read_schema(file_path).names:
+                return int(pq.read_metadata(file_path).num_rows)
+            table = pq.read_table(file_path, columns=["trade_id"])
+            return int(pc.count_distinct(table.column("trade_id")).as_py())
         except Exception as e:
             logger.warning(f"Error reading {file_path}: {e}")
             return 0

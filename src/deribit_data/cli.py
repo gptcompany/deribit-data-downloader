@@ -282,7 +282,8 @@ def sync(ctx: click.Context, currency: str, catalog: Path | None) -> None:
         console.print("[yellow]No existing data. Run backfill first.[/yellow]")
         return
 
-    start_date = last_ts + timedelta(seconds=1)
+    # Included: its instant may hold trades not stored yet; storage merges by trade_id.
+    start_date = last_ts
     end_date = datetime.now(UTC)
 
     console.print(f"[bold]Sync {currency}[/bold]")

@@ -107,13 +107,13 @@ def _trade_ids(storage: ParquetStorage, currency: str) -> list[str]:
     return sorted(storage.load_trades(currency).column("trade_id").to_pylist())
 
 
-def test_catchup_resumes_trades_after_last_stored_trade(
+def test_catchup_resumes_trades_from_last_stored_trade(
     tmp_catalog: Path, seeded: Callable[[], ParquetStorage]
 ) -> None:
     result = _run(tmp_catalog)
     assert result.exit_code == 0, result.output
     for cur in ("BTC", "ETH"):
-        assert FakeFetcher.trade_starts[cur] == LAST_TRADE + timedelta(seconds=1)
+        assert FakeFetcher.trade_starts[cur] == LAST_TRADE
         assert _trade_ids(seeded(), cur) == sorted([f"{cur}-old", f"{cur}-1", f"{cur}-2"])
 
 
@@ -152,7 +152,7 @@ def test_catchup_after_crash_resumes_from_what_was_saved(
     second = _run(tmp_catalog)
     assert second.exit_code == 0, second.output
     # Restart point is the trade saved before the crash, not the original tail.
-    assert FakeFetcher.trade_starts["BTC"] == LAST_TRADE + timedelta(days=1, seconds=1)
+    assert FakeFetcher.trade_starts["BTC"] == LAST_TRADE + timedelta(days=1)
     assert _trade_ids(seeded(), "BTC") == sorted(["BTC-old", "BTC-1", "BTC-2"])
 
 
