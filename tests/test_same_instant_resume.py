@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pyarrow.parquet as pq
 import pytest
 import respx
 from click.testing import CliRunner
@@ -132,6 +133,31 @@ def test_recovery_backfill_only_adds(cfg: DeribitConfig, serve: Serve) -> None:
     assert result.exit_code == 0, result.output
     assert _stored_ids(cfg) == ["a", "b", "c", "d", "e", "x", "y"]
     assert unserved_file.read_bytes() == before
+
+
+def _strip_ids(path: Path) -> None:
+    """Rewrite a day with the old reduced schema (issue #14)."""
+    table = pq.read_table(path)
+    pq.write_table(table.drop_columns(["trade_id", "index_price", "mark_price"]), path)
+
+
+def test_recovery_backfill_stops_on_a_day_without_ids(cfg: DeribitConfig, serve: Serve) -> None:
+    """Without stored ids there is nothing to merge on: fail, leave the file as it is."""
+    (old_file,) = _store(cfg, [_raw("a", T0)])
+    _strip_ids(old_file)
+    before = old_file.read_bytes()
+    serve(SPLIT_INSTANT)
+    args = ["backfill", "--currency", "BTC", "--start", "2024-12-02", "--end", "2024-12-03"]
+    assert CliRunner().invoke(main, args).exit_code != 0
+    assert old_file.read_bytes() == before
+
+
+def test_reconciliation_counts_rows_of_a_day_without_ids(cfg: DeribitConfig, serve: Serve) -> None:
+    (old_file,) = _store(cfg, [_raw("a", T0), _raw("b", T0)])
+    _strip_ids(old_file)
+    serve([_raw("a", T0), _raw("b", T0)])
+    with DataReconciler(cfg, cfg.catalog_path) as reconciler:
+        assert reconciler.reconcile_date("BTC", DAY).local_count == 2
 
 
 def test_reconciliation_counts_split_instant_once(cfg: DeribitConfig, serve: Serve) -> None:
