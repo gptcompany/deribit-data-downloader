@@ -38,6 +38,22 @@ def _ids(trades_data: list[dict[str, Any]]) -> set[str]:
     return {str(t["trade_id"]) for t in trades_data if t.get("trade_id")}
 
 
+def _trusted(answer: Any, start_ts: int, end_ts: int, served: set[str]) -> list[dict[str, Any]]:
+    """The trades of one page, or RuntimeError; it must repeat the ids in `served`."""
+    match answer:
+        case {"result": {"trades": list(page), "has_more": bool()}}:
+            if not all(isinstance(t, dict) for t in page):
+                raise RuntimeError("malformed page: a trade is not an object")
+        case _:
+            raise RuntimeError("malformed page: trades or has_more missing")
+    instants = [start_ts, *(t.get("timestamp") for t in page), end_ts]
+    if any(type(ts) is not int for ts in instants) or instants != sorted(instants):
+        raise RuntimeError("timestamps not integer, or out of order or range")
+    if missing := served - _ids(page):
+        raise RuntimeError(f"page omits {len(missing)} trades already served at {start_ts}")
+    return page
+
+
 class DeribitFetcher:
     """Streaming fetcher for Deribit historical data.
 
@@ -250,10 +266,8 @@ class DeribitFetcher:
             if batch:
                 yield batch
 
-    def _read_page(
-        self, currency: str, start_ts: int, end_ts: int, served: set[str]
-    ) -> tuple[list[dict[str, Any]], bool]:
-        """One trusted page and its `has_more`; it must repeat the trades in `served`."""
+    def _read_page(self, currency: str, start_ts: int, end_ts: int) -> dict[str, Any]:
+        """The answer for one page, still to be checked."""
         url = f"{self.config.base_url}/get_last_trades_by_currency"
         params: dict[str, Any] = {
             "currency": currency,
@@ -264,19 +278,7 @@ class DeribitFetcher:
             "start_timestamp": start_ts,
             "end_timestamp": end_ts,
         }
-
-        match self._request_with_backoff(url, params):
-            case {"result": {"trades": list(page), "has_more": bool(has_more)}}:
-                if not all(isinstance(t, dict) for t in page):
-                    raise RuntimeError("malformed page: a trade is not an object")
-            case _:
-                raise RuntimeError("malformed page: trades or has_more missing")
-        instants = [start_ts, *(t.get("timestamp") for t in page), end_ts]
-        if any(type(ts) is not int for ts in instants) or instants != sorted(instants):
-            raise RuntimeError("timestamps not integer, or out of order or range")
-        if missing := served - _ids(page):
-            raise RuntimeError(f"page omits {len(missing)} trades already served at {start_ts}")
-        return page, has_more
+        return self._request_with_backoff(url, params)
 
     def _read_window(
         self, currency: str, start_ts: int, end_ts: int, stored_ids: frozenset[str]
@@ -294,7 +296,10 @@ class DeribitFetcher:
         try:
             for _ in range(self.config.max_pages):
                 upper = start_ts if probing else end_ts
-                page, has_more = self._read_page(currency, start_ts, upper, served)
+                match answer := self._read_page(currency, start_ts, upper):
+                    case {"result": {"has_more": bool(received)}}:
+                        has_more = received  # the error reports it for a refused page too
+                page = _trusted(answer, start_ts, upper, served)
                 if _ids(page) - served or any(t not in trades_data for t in page if not _ids([t])):
                     owed = False
                 trades_data += page
@@ -321,27 +326,21 @@ class DeribitFetcher:
             raise RuntimeError(f"{day}: not closed, not saved; {state}: {e}") from e
 
     def _accept(
-        self,
-        currency: str,
-        trades_data: list[dict[str, Any]],
-        seen: set[str],
-        dead_letter_queue: DeadLetterQueue | None,
+        self, currency: str, rows: list[dict[str, Any]], seen: set[str], dlq: DeadLetterQueue | None
     ) -> list[OptionTrade]:
         """Valid trades not in `seen`, once each: a malformed copy does not hide a valid one."""
         batch: list[OptionTrade] = []
-        for trade_data in trades_data:
-            if _ids([trade_data]) & seen:
+        for row in rows:
+            if _ids([row]) & seen:
                 continue
-            trade, error = self._parse_trade(trade_data)
+            trade, error = self._parse_trade(row)
             if trade:
                 batch.append(trade)
                 seen.add(trade.trade_id)
-            elif error and dead_letter_queue:
-                dead_letter_queue.add(
-                    FailedTrade(raw_data=trade_data, error=error, currency=currency)
-                )
+            elif error and dlq:
+                dlq.add(FailedTrade(raw_data=row, error=error, currency=currency))
             else:
-                logger.warning(f"Discarded {currency} trade: {error} ({trade_data})")
+                logger.warning(f"Discarded {currency} trade: {error} ({row})")
         return batch
 
     def fetch_dvol(
