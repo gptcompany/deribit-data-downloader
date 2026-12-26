@@ -21,7 +21,7 @@ Systemd timer example:
 
 import logging
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 from deribit_data.config import DeribitConfig
 from deribit_data.fetcher import DeribitFetcher
@@ -58,7 +58,8 @@ def sync_currency(config: DeribitConfig, currency: str) -> int:
         logger.warning(f"No existing data for {currency}. Run backfill first.")
         return 0
 
-    start_date = last_ts + timedelta(seconds=1)
+    # Included: its instant may hold trades not stored yet; storage merges by trade_id.
+    start_date = last_ts
     end_date = datetime.now(UTC)
 
     logger.info(f"Syncing {currency} from {start_date.isoformat()}")
