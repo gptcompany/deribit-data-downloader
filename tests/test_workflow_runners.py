@@ -129,7 +129,7 @@ def test_repository_workflows_pass():
     assert checker.main() == 0
 
 
-PUBLIC_CI = checker.PUBLIC_RUNNER
+PUBLIC_CI, PUBLIC_DOCKER = checker.PUBLIC_RUNNERS
 
 
 def public_repo(tmp_path, monkeypatch, runner, docker_jobs=False):
@@ -149,11 +149,15 @@ def public_repo(tmp_path, monkeypatch, runner, docker_jobs=False):
 @pytest.mark.parametrize(
     ("runner", "expected"),
     [
-        # Operator rule 2026-12-26: public repository jobs run only on free GitHub-hosted runners.
-        ("ubuntu-latest", 0),
+        (PUBLIC_CI, 0),
+        (PUBLIC_DOCKER, 0),
+        # Operator rule 2026-11-13: no public repository job depends on GitHub-hosted minutes.
+        ("ubuntu-latest", 1),
+        # Operator rule 2026-11-15: not even fork pull requests run on a hosted runner; the
+        # repository approval policy (all_external_contributors) gates fork code instead.
         ("${{ vars.CI_RUNS_ON }}", 1),
-        ("${{ vars.CI_RUNS_ON || 'sg-ci' }}", 1),
-        ("sg-priv", 1),
+        ("${{ vars.CI_RUNS_ON || 'sg-ci' }}", 0),
+        ("sg-priv", 0),
         (
             "${{ github.event.pull_request.head.repo.full_name != github.repository"
             " && 'ubuntu-latest' || 'sg-priv' }}",
@@ -164,7 +168,7 @@ def public_repo(tmp_path, monkeypatch, runner, docker_jobs=False):
         ("[ubuntu-latest]", 1),
     ],
 )
-def test_public_repository_requires_the_hosted_runner(tmp_path, monkeypatch, runner, expected):
+def test_public_repository_requires_self_hosted_selectors(tmp_path, monkeypatch, runner, expected):
     public_repo(tmp_path, monkeypatch, runner)
     assert checker.main() == expected
 
