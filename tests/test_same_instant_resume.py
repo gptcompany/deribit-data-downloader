@@ -16,7 +16,7 @@ from deribit_data import cli
 from deribit_data.checkpoint import CheckpointManager
 from deribit_data.config import DeribitConfig
 from deribit_data.dead_letter import DeadLetterQueue
-from deribit_data.fetcher import DAY_MS, DeribitFetcher
+from deribit_data.fetcher import DeribitFetcher
 from deribit_data.storage import ParquetStorage
 
 D2, D3, D4, D5 = (int(datetime(2024, 12, d, tzinfo=UTC).timestamp() * 1000) for d in (2, 3, 4, 5))
@@ -269,7 +269,7 @@ def test_day_without_ids_stops_sync_and_backfill(cfg: DeribitConfig, serve: Serv
 
 def test_recovery_backfill_only_adds(cfg: DeribitConfig, serve: Serve) -> None:
     """Re-running a stored window keeps rows the API no longer serves."""
-    (unserved_file, _) = _store(cfg, [_raw("x", T0 - DAY_MS), A, _raw("y", T0 + 5)])
+    (unserved_file, _) = _store(cfg, [_raw("x", T0 - (D3 - D2)), A, _raw("y", T0 + 5)])
     before = unserved_file.read_bytes()
     serve(SPLIT_INSTANT, page_size=3)
     assert _backfill(1, 3).exit_code == 0

@@ -282,9 +282,7 @@ def sync(ctx: click.Context, currency: str, catalog: Path | None) -> None:
         console.print("[yellow]No existing data. Run backfill first.[/yellow]")
         return
 
-    # The fetcher reads its whole day again: trades may be missing before it too.
-    start_date = last_ts
-    stored_ids = storage.get_trade_ids(currency, last_ts)
+    start_date = last_ts + timedelta(seconds=1)
     end_date = datetime.now(UTC)
 
     console.print(f"[bold]Sync {currency}[/bold]")
@@ -297,7 +295,6 @@ def sync(ctx: click.Context, currency: str, catalog: Path | None) -> None:
             start_date=start_date,
             end_date=end_date,
             dead_letter_queue=dlq,
-            stored_ids=stored_ids,
         ):
             written_files = storage.save_trades(batch, currency)
             for f in written_files:
