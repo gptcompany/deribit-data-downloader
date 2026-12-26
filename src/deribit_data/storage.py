@@ -322,6 +322,16 @@ class ParquetStorage:
         timestamps: list[datetime] = table.column("timestamp").to_pylist()
         return max(timestamps)
 
+    def get_trade_ids(self, currency: str, day: datetime) -> frozenset[str]:
+        """Ids stored for a day; ValueError if some are missing (old schema, issue #14)."""
+        file_path = self._get_trade_file_path(currency, day)
+        table = pq.read_table(file_path)
+        if "trade_id" not in table.column_names or table["trade_id"].null_count:
+            raise ValueError(
+                f"{currency} {file_path.name}: no trade_id, stopped until recovery verified in #14"
+            )
+        return frozenset(table["trade_id"].to_pylist())
+
     def get_stats(self, currency: str) -> dict[str, Any]:
         """Get statistics for a currency's data.
 
