@@ -1,5 +1,6 @@
 """Trades sharing a millisecond must survive page breaks and resumes, exactly once."""
 
+import runpy
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -119,6 +120,28 @@ def test_sync_resumes_from_the_last_stored_instant(cfg: DeribitConfig, serve: Se
     serve(upstream)
     result = CliRunner().invoke(main, ["sync", "--currency", "BTC"])
     assert result.exit_code == 0, result.output
+    assert _stored_ids(cfg) == ["a", "b", "c", "d"]
+
+
+def _run_sync_command(cfg: DeribitConfig) -> None:
+    result = CliRunner().invoke(main, ["sync", "--currency", "BTC"])
+    assert result.exit_code == 0, result.output
+
+
+def _run_example(cfg: DeribitConfig) -> None:
+    path = Path(__file__).parents[1] / "examples/daily_sync.py"
+    runpy.run_path(str(path))["sync_currency"](cfg, "BTC")
+
+
+@pytest.mark.parametrize("run_sync", [_run_sync_command, _run_example])
+def test_sync_keeps_trades_within_a_second_of_the_last_one(
+    cfg: DeribitConfig, serve: Serve, run_sync: Callable[[DeribitConfig], None]
+) -> None:
+    """F-1418: the daily run restarted one second after the last stored trade."""
+    upstream = [_raw("a", T0), _raw("b", T0 + 1), _raw("c", T0 + 999), _raw("d", T0 + 1000)]
+    _store(cfg, upstream[:1])
+    serve(upstream)
+    run_sync(cfg)
     assert _stored_ids(cfg) == ["a", "b", "c", "d"]
 
 
