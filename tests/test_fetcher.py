@@ -163,7 +163,7 @@ class TestDeribitFetcher:
                 fetcher.fetch_trades_streaming(
                     currency="BTC",
                     start_date=datetime(2024, 1, 1, tzinfo=UTC),
-                    end_date=datetime(2024, 1, 2, tzinfo=UTC),
+                    end_date=datetime(2024, 1, 1, 23, 59, 59, tzinfo=UTC),
                 )
             )
 

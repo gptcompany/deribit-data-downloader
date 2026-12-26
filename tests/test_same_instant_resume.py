@@ -1,7 +1,6 @@
-"""Trades sharing a millisecond must survive page breaks and resumes, exactly once."""
+"""A UTC day is saved only once read to its end; no trade is lost or saved twice."""
 
 import re
-import runpy
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,60 +10,56 @@ import httpx
 import pyarrow.parquet as pq
 import pytest
 import respx
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
 
+from deribit_data import cli
 from deribit_data.checkpoint import CheckpointManager
-from deribit_data.cli import main
 from deribit_data.config import DeribitConfig
 from deribit_data.dead_letter import DeadLetterQueue
 from deribit_data.fetcher import DeribitFetcher
 from deribit_data.storage import ParquetStorage
 
-DAY = datetime(2024, 12, 2, tzinfo=UTC)
-NEXT_DAY = datetime(2024, 12, 3, tzinfo=UTC)
-T0 = int(datetime(2024, 12, 2, 10, 0, 0, tzinfo=UTC).timestamp() * 1000)
+DAY_MS = 86_400_000
+D2, D3, D4, D5 = (int(datetime(2024, 12, d, tzinfo=UTC).timestamp() * 1000) for d in (2, 3, 4, 5))
+T0 = D2 + 10 * 3_600_000
+NOW = D5 + 12 * 3_600_000  # what the CLI takes as the current time
 
-Page = tuple[list[dict[str, Any]], bool | None]
+Page = tuple[list[Any], bool | None] | int  # an int is an HTTP error status
 Serve = Callable[..., list[tuple[int, int]]]
 
 
+class _Clock(datetime):
+    @classmethod
+    def now(cls, tz: Any = None) -> datetime:
+        return datetime.fromtimestamp(NOW / 1000, tz=tz)
+
+
 def _raw(trade_id: str | None, timestamp: int) -> dict[str, Any]:
-    trade = {
-        "instrument_name": "BTC-27DEC24-100000-C",
-        "timestamp": timestamp,
-        "price": 0.05,
-        "iv": 65.0,
-        "amount": 1.0,
-        "direction": "buy",
-    }
+    trade = {"timestamp": timestamp, "instrument_name": "BTC-27DEC24-100000-C", "price": 0.05}
+    trade |= {"iv": 65.0, "amount": 1.0, "direction": "buy"}
     return trade if trade_id is None else {**trade, "trade_id": trade_id}
 
 
+A, B, C = _raw("a", T0), _raw("b", T0), _raw("c", T0 + 1)
 # With pages of three, the first page ends between "c" and "d", which share a millisecond.
-SPLIT_INSTANT = [
-    _raw("a", T0),
-    _raw("b", T0 + 1),
-    _raw("c", T0 + 2),
-    _raw("d", T0 + 2),
-    _raw("e", T0 + 3),
-]
+SPLIT_INSTANT = [_raw(i, T0 + ms) for i, ms in (("a", 0), ("b", 1), ("c", 2), ("d", 2), ("e", 3))]
 
 
 @pytest.fixture
 def cfg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DeribitConfig:
     """Config read from the environment, as the CLI commands do."""
-    monkeypatch.setenv("DERIBIT_CATALOG_PATH", str(tmp_path / "catalog"))
-    monkeypatch.setenv("DERIBIT_CHECKPOINT_DIR", str(tmp_path / "checkpoints"))
-    monkeypatch.setenv("DERIBIT_RATE_LIMIT_DELAY", "0")
+    env = {"CATALOG_PATH": tmp_path / "catalog", "CHECKPOINT_DIR": tmp_path / "checkpoints"}
+    limits = {"RATE_LIMIT_DELAY": 0, "MAX_RETRIES": 1, "MAX_PAGES": 100}
+    for name, value in {**env, **limits}.items():
+        monkeypatch.setenv(f"DERIBIT_{name}", str(value))
+    monkeypatch.setattr("deribit_data.fetcher.time.sleep", lambda _: None)
+    monkeypatch.setattr(cli, "datetime", _Clock)
     return DeribitConfig.from_env()
 
 
 @pytest.fixture
 def serve(respx_mock: respx.MockRouter) -> Serve:
-    """Fake history API: inclusive time range, ascending, `has_more` when truncated.
-
-    Answers with the `script` pages first, if any. Returns the ranges requested so far.
-    """
+    """Fake history API: answers `script` first, then `trades`; returns the ranges requested."""
 
     def _serve(
         trades: list[dict[str, Any]], page_size: int = 100, script: Iterable[Page] = ()
@@ -78,8 +73,9 @@ def serve(respx_mock: respx.MockRouter) -> Serve:
             asked.append((start, end))
             pending = [t for t in trades if start <= t["timestamp"] <= end]
             page = scripted.pop(0) if scripted else (pending[:page_size], len(pending) > page_size)
-            result = {"trades": page[0], "has_more": page[1]}
-            return httpx.Response(200, json={"result": result})
+            if isinstance(page, int):
+                return httpx.Response(page)
+            return httpx.Response(200, json={"result": {"trades": page[0], "has_more": page[1]}})
 
         respx_mock.get(path__regex=r".*/get_last_trades_by_currency$").mock(side_effect=handler)
         return asked
@@ -87,10 +83,20 @@ def serve(respx_mock: respx.MockRouter) -> Serve:
     return _serve
 
 
-def _fetch_ids(cfg: DeribitConfig, **kwargs: Any) -> list[str]:
-    with DeribitFetcher(cfg) as fetcher:
-        batches = list(fetcher.fetch_trades_streaming("BTC", DAY, NEXT_DAY, **kwargs))
-    return [trade.trade_id for batch in batches for trade in batch]
+def _run(command: str, *args: str) -> Result:
+    return CliRunner().invoke(cli.main, [command, "--currency", "BTC", *args])
+
+
+def _backfill(start: int, end: int, *args: str) -> Result:
+    return _run("backfill", "--start", f"2024-12-0{start}", "--end", f"2024-12-0{end}", *args)
+
+
+def _sync() -> int:
+    """Run `sync` and return the number of new trades it reports."""
+    result = _run("sync")
+    match = re.search(r"Synced (\d+) new trades", result.output)
+    assert result.exit_code == 0 and match, result.output
+    return int(match[1])
 
 
 def _store(cfg: DeribitConfig, trades: list[dict[str, Any]]) -> list[Path]:
@@ -99,199 +105,201 @@ def _store(cfg: DeribitConfig, trades: list[dict[str, Any]]) -> list[Path]:
     return ParquetStorage(cfg.catalog_path).save_trades([t for t in parsed if t], "BTC")
 
 
-def _stored_ids(cfg: DeribitConfig) -> list[str]:
-    table = ParquetStorage(cfg.catalog_path).load_trades("BTC")
-    return sorted(table.column("trade_id").to_pylist())
+def _saved(cfg: DeribitConfig) -> dict[int, list[str]]:
+    """Ids in each daily file, by day of the month."""
+    files = cfg.catalog_path.glob("BTC/trades/*.parquet")
+    return {int(f.stem[-2:]): sorted(pq.read_table(f)["trade_id"].to_pylist()) for f in files}
 
 
-def test_instant_split_across_pages_is_returned_once(cfg: DeribitConfig, serve: Serve) -> None:
-    serve(SPLIT_INSTANT, page_size=3)
-    assert _fetch_ids(cfg) == ["a", "b", "c", "d", "e"]
+def _checkpoint(cfg: DeribitConfig, save_ms: int | None = None) -> int | None:
+    """Timestamp in the checkpoint on disk, if any; `save_ms` writes one first."""
+    manager = CheckpointManager(cfg.checkpoint_dir)
+    if save_ms:
+        manager.save(manager.create_initial("BTC").update_progress(save_ms, 100, 1))
+    state = manager.load("BTC")
+    return state.last_timestamp_ms if state else None
 
 
-def test_checkpoint_resume_includes_the_last_instant(cfg: DeribitConfig, serve: Serve) -> None:
-    serve(SPLIT_INSTANT)
-    assert _fetch_ids(cfg, resume_from_ms=T0 + 2) == ["c", "d", "e"]
-
-
-def test_page_filled_by_one_instant_fails(cfg: DeribitConfig, serve: Serve) -> None:
-    serve([_raw(i, T0) for i in ("a", "b", "c")], page_size=2)
-    with pytest.raises(RuntimeError, match="one millisecond"):
-        _fetch_ids(cfg)
-
-
-A, B = _raw("a", T0), _raw("b", T0)
+FULL, LAST_MS = ([A, B], True), ([_raw("a", D3 - 1), _raw("b", D3 - 1)], True)
 
 
 @pytest.mark.parametrize(
-    ("script", "prefix", "error"),
+    ("script", "error"),
     [
-        ([([_raw("a", T0 + 1)], True), ([], True)], ["a"], "empty page"),
-        ([([A], None)], [], "malformed page"),
-        ([([_raw("a", T0 + 9), _raw("b", T0 + 2)], False)], [], "order or range"),
-        ([([_raw("a", T0 - 1)], False)], [], "order or range"),
-        ([([A, B], True), ([A], False)], [], "omits"),
+        ([([], True)], "empty page"),
+        ([([A], None)], "malformed page"),
+        ([(["x"], False)], "malformed page"),
+        ([([C, A], False)], "order or range"),
+        ([([_raw("a", D2 - 1)], False)], "order or range"),
+        ([FULL, ([A, C], False)], "omits"),
+        ([([A], True), ([A], False)], "nothing new"),
+        ([FULL, FULL, ([A, B], False), ([], False)], "nothing new"),
+        ([LAST_MS, LAST_MS, (LAST_MS[0], False)], "nothing new"),
+        ([FULL, FULL, ([A], False)], "omits"),
+        ([FULL, FULL, FULL], "one millisecond"),
+        ([([_raw(str(i + n), T0 + i + n) for n in (0, 1)], True) for i in range(100)], "max_pages"),
+        ([FULL, 500], "BTC 2024-12-02.*2 distinct ids, has_more True.*Max retries"),
     ],
 )
-def test_untrusted_page_fails_after_the_valid_prefix(
-    cfg: DeribitConfig, serve: Serve, script: list[Page], prefix: list[str], error: str
+def test_unclosed_day_writes_nothing(
+    cfg: DeribitConfig, serve: Serve, script: list[Page], error: str
 ) -> None:
     serve([], script=script)
-    ids: list[str] = []
-    with DeribitFetcher(cfg) as fetcher, pytest.raises(RuntimeError, match=error):
-        for batch in fetcher.fetch_trades_streaming("BTC", DAY, NEXT_DAY, resume_from_ms=T0):
-            ids += [trade.trade_id for trade in batch]
-    assert ids == prefix
+    result = _backfill(2, 3)
+    assert result.exit_code != 0 and re.search(error, str(result.exception))
+    assert (_saved(cfg), _checkpoint(cfg)) == ({}, None)
 
 
-def test_page_limit_is_an_error(cfg: DeribitConfig, serve: Serve) -> None:
-    serve(SPLIT_INSTANT, page_size=2)
-    with pytest.raises(RuntimeError, match="max_pages"):
-        _fetch_ids(cfg.model_copy(update={"max_pages": 1}))
+def test_failed_backfill_resumes_from_the_last_closed_day(cfg: DeribitConfig, serve: Serve) -> None:
+    x, *day3 = [_raw("x", T0), _raw("a", D3 + 5), _raw("b", D3 + 6), _raw("c", D3 + 6)]
+    asked = serve([x, *day3], script=[([x], False), (day3[:2], True), 500])
+    assert _backfill(2, 4).exit_code != 0
+    assert (_saved(cfg), _checkpoint(cfg)) == ({2: ["x"]}, T0)
+    assert _backfill(2, 4, "--resume").exit_code == 0
+    assert asked[3] == (D2, D3 - 1)
+    assert (_saved(cfg), _checkpoint(cfg)) == ({2: ["x"], 3: ["a", "b", "c"]}, None)
 
 
-def _backfill(*args: str) -> int:
-    command = ["backfill", "--currency", "BTC", *args]
-    return CliRunner().invoke(main, command).exit_code
+def test_old_checkpoint_restarts_from_midnight(cfg: DeribitConfig, serve: Serve) -> None:
+    """Checkpoints written before this rule point inside a day that was never closed."""
+    _store(cfg, [SPLIT_INSTANT[2]])
+    _checkpoint(cfg, save_ms=T0 + 2)
+    asked = serve(SPLIT_INSTANT, page_size=3)
+    assert _backfill(2, 3, "--resume").exit_code == 0
+    assert asked[0][0] == D2
+    assert _saved(cfg) == {2: ["a", "b", "c", "d", "e"]}
 
 
-def _file_ids(cfg: DeribitConfig, day: str) -> list[str]:
-    table = pq.read_table(cfg.catalog_path / "BTC" / "trades" / f"{day}.parquet")
-    return sorted(table.column("trade_id").to_pylist())
+def test_failed_sync_does_not_move_past_the_day(cfg: DeribitConfig, serve: Serve) -> None:
+    x = _raw("x", T0 - 1)
+    _store(cfg, [x])
+    serve([x, A, B, C, _raw("d", D3)], script=[([x, A, B], True), 500])
+    assert _run("sync").exit_code != 0
+    assert _saved(cfg) == {2: ["x"]}
+    assert _sync() == 4
+    assert _saved(cfg) == {2: ["a", "b", "c", "x"], 3: ["d"]}
 
 
-def test_full_instant_before_midnight_continues_after_it(cfg: DeribitConfig, serve: Serve) -> None:
-    midnight = int(NEXT_DAY.timestamp() * 1000)
-    trades = [_raw("a", midnight - 1), _raw("b", midnight - 1), _raw("c", midnight)]
-    asked = serve(trades, page_size=2)
-    assert _backfill("--start", "2024-12-02", "--end", "2024-12-04") == 0
-    assert asked[-1][0] == midnight
-    assert _file_ids(cfg, "2024-12-02") == ["a", "b"]
-    assert _file_ids(cfg, "2024-12-03") == ["c"]
-
-
-def test_failed_backfill_resumes_from_what_it_saved(cfg: DeribitConfig, serve: Serve) -> None:
-    trades = [_raw("a", T0), _raw("b", T0 + 1), _raw("c", T0 + 1)]
-    asked = serve(trades, script=[(trades[:2], True), ([], True)])
-    window = ("--start", "2024-12-02", "--end", "2024-12-03")
-    checkpoints = CheckpointManager(cfg.checkpoint_dir)
-
-    assert _backfill(*window) != 0
-    assert _stored_ids(cfg) == ["a", "b"]
-    checkpoint = checkpoints.load("BTC")
-    assert checkpoint is not None
-    assert checkpoint.last_timestamp_ms == T0 + 1
-
-    assert _backfill(*window, "--resume") == 0
-    assert asked[2][0] == T0 + 1
-    assert _stored_ids(cfg) == ["a", "b", "c"]
-    assert not checkpoints.exists("BTC")
-
-
-def test_one_valid_copy_of_a_trade_is_kept(cfg: DeribitConfig, serve: Serve) -> None:
+def test_sync_closes_one_day_at_a_time(cfg: DeribitConfig, serve: Serve) -> None:
     _store(cfg, [A])
-    new_day = _raw("c", T0 + 86_400_000)
-    serve([A, {**B, "price": "bad"}, B, B, new_day, new_day])
-    assert _run_sync_command(cfg) == 2
-    assert _stored_ids(cfg) == ["a", "b", "c"]
+    trades = [A, C, _raw("q", D3 + 7), _raw("r", D5 + 7)]
+    asked = serve(trades, script=[([A, C], False), (trades[2:3], False), 500])
+    assert _run("sync").exit_code != 0
+    assert _saved(cfg) == {2: ["a", "c"], 3: ["q"]}
+
+    assert _sync() == 1  # the 4th is empty and still asked for
+    assert asked[3:] == [(D3, D4 - 1), (D4, D5 - 1), (D5, NOW)]
+
+    trades.insert(3, _raw("late", D5 + 6))  # older than the last saved trade
+    assert _sync() == 1
+    assert asked[6:] == [(D5, NOW)]
+    assert _saved(cfg) == {2: ["a", "c"], 3: ["q"], 5: ["late", "r"]}
+
+
+@pytest.mark.parametrize("probed_b", [{}, {"price": "bad"}])
+def test_full_instant_before_midnight_continues_after_it(
+    cfg: DeribitConfig, serve: Serve, probed_b: dict[str, Any]
+) -> None:
+    ms = D3 - 2
+    full = [_raw("a", ms), _raw("b", ms)]
+    script = [(full, True), (full, True), ([full[0], {**full[1], **probed_b}], False)]
+    asked = serve([*full, _raw("c", ms + 1), _raw("d", D3)], script=script)
+    assert _backfill(2, 4).exit_code == 0
+    assert asked[2:4] == [(ms, ms), (ms + 1, D3 - 1)]
+    assert _saved(cfg) == {2: ["a", "b", "c"], 3: ["d"]}
+
+
+@pytest.mark.parametrize("bad", [{"price": "bad"}, {"iv": "bad"}, {"instrument_name": 7}])
+def test_one_valid_copy_of_a_trade_is_kept(cfg: DeribitConfig, serve: Serve, bad: Any) -> None:
+    _store(cfg, [A])
+    new_day = _raw("c", D3)
+    serve([A, {**B, **bad}, B, B, new_day, new_day])
+    assert _sync() == 2
+    assert _saved(cfg) == {2: ["a", "b"], 3: ["c"]}
+    assert len(DeadLetterQueue(cfg.catalog_path).load_failures("BTC")) == 1
 
 
 def test_trades_without_id_are_logged_without_a_queue(
     cfg: DeribitConfig, serve: Serve, caplog: pytest.LogCaptureFixture
 ) -> None:
     serve([_raw(None, T0)])
-    assert _fetch_ids(cfg) == []
+    day = datetime(2024, 12, 2, tzinfo=UTC)
+    with DeribitFetcher(cfg) as fetcher:
+        assert list(fetcher.fetch_trades_streaming("BTC", day, day.replace(hour=23))) == []
     assert "Missing trade_id" in caplog.text
 
 
-def test_example_queues_trades_without_id(cfg: DeribitConfig, serve: Serve) -> None:
-    _store(cfg, [A])
-    serve([A, _raw(None, T0)])
-    assert _run_example(cfg) == 0
-    assert len(DeadLetterQueue(cfg.catalog_path).load_failures("BTC")) == 1
-
-
-def test_legacy_tail_names_the_gap_and_the_restart(cfg: DeribitConfig, serve: Serve) -> None:
-    """The restart skips the rest of the legacy day: the error says so, nothing recovers it."""
-    tail = int(datetime(2024, 12, 2, 23, 59, 54, 560000, tzinfo=UTC).timestamp() * 1000)
-    (legacy,) = _store(cfg, [_raw("a", tail)])
-    _strip_ids(legacy)
-    before = legacy.read_bytes()
-    result = CliRunner().invoke(main, ["sync", "--currency", "BTC"])
-    for part in ("2024-12-02T23:59:54.560000+00:00", "--start 2024-12-03", "#14"):
-        assert part in str(result.exception)
-    assert _example()["main"]() == 1
-
-    midnight = int(NEXT_DAY.timestamp() * 1000)
-    serve([_raw("lost", tail), _raw("lost2", tail + 1440), _raw("n", midnight + 1000)])
-    assert _backfill("--start", "2024-12-03", "--end", "2024-12-04") == 0
-    assert _run_sync_command(cfg) == 0
-    assert _file_ids(cfg, "2024-12-03") == ["n"]
-    assert legacy.read_bytes() == before
-
-
-def test_trades_without_id_go_to_dead_letters(cfg: DeribitConfig, serve: Serve) -> None:
-    serve([_raw(None, T0), _raw(None, T0), _raw("a", T0)])
-    dlq = DeadLetterQueue(cfg.catalog_path)
-    assert _fetch_ids(cfg, dead_letter_queue=dlq) == ["a"]
-    assert dlq.get_total_failures("BTC") == 2
-
-
-def _run_sync_command(cfg: DeribitConfig) -> int:
-    """Run `sync` and return the number of new trades it reports."""
-    result = CliRunner().invoke(main, ["sync", "--currency", "BTC"])
-    assert result.exit_code == 0, result.output
-    match = re.search(r"Synced (\d+) new trades", result.output)
-    assert match, result.output
-    return int(match[1])
-
-
-def _example() -> dict[str, Any]:
-    return runpy.run_path(str(Path(__file__).parents[1] / "examples/daily_sync.py"))
-
-
-def _run_example(cfg: DeribitConfig) -> int:
-    return _example()["sync_currency"](cfg, "BTC")
-
-
-@pytest.mark.parametrize("run_sync", [_run_sync_command, _run_example])
 def test_sync_keeps_trades_within_a_second_of_the_last_one(
-    cfg: DeribitConfig, serve: Serve, run_sync: Callable[[DeribitConfig], int]
+    cfg: DeribitConfig, serve: Serve
 ) -> None:
     """F-1418: the daily run restarted one second after the last stored trade."""
-    upstream = [_raw("a", T0), _raw("b", T0 + 1), _raw("c", T0 + 999), _raw("d", T0 + 1000)]
-    _store(cfg, upstream[:1])
-    serve(upstream)
-    assert run_sync(cfg) == 3
-    assert run_sync(cfg) == 0
-    assert _stored_ids(cfg) == ["a", "b", "c", "d"]
+    _store(cfg, [A])
+    serve([A, _raw("b", T0 + 1), _raw("c", T0 + 999), _raw("d", T0 + 1000)])
+    assert (_sync(), _sync()) == (3, 0)
+    assert _saved(cfg) == {2: ["a", "b", "c", "d"]}
+
+
+def test_sync_fails_if_a_stored_trade_is_not_served(cfg: DeribitConfig, serve: Serve) -> None:
+    (stored,) = _store(cfg, [A, B])
+    before = stored.read_bytes()
+    serve([A, C])
+    assert "1 stored trades are not served" in str(_run("sync").exception)
+    assert stored.read_bytes() == before
+
+
+def test_day_without_ids_stops_sync_and_backfill(cfg: DeribitConfig, serve: Serve) -> None:
+    """Without stored ids there is nothing to merge on: fail, leave the file as it is."""
+    (legacy,) = _store(cfg, [A])
+    table = pq.read_table(legacy)  # old reduced schema, issue #14
+    pq.write_table(table.drop_columns(["trade_id", "index_price", "mark_price"]), legacy)
+    before = legacy.read_bytes()
+    asked = serve(SPLIT_INSTANT)
+    error = str(_run("sync").exception)
+    assert "#14" in error and legacy.name in error and "backfill" not in error
+    assert asked == []
+    assert _backfill(2, 3).exit_code != 0
+    assert legacy.read_bytes() == before
 
 
 def test_recovery_backfill_only_adds(cfg: DeribitConfig, serve: Serve) -> None:
     """Re-running a stored window keeps rows the API no longer serves."""
-    day_before = T0 - 86_400_000
-    (unserved_file, _) = _store(cfg, [_raw("x", day_before), _raw("a", T0), _raw("y", T0 + 5)])
+    (unserved_file, _) = _store(cfg, [_raw("x", T0 - DAY_MS), A, _raw("y", T0 + 5)])
     before = unserved_file.read_bytes()
     serve(SPLIT_INSTANT, page_size=3)
-    args = ["backfill", "--currency", "BTC", "--start", "2024-12-01", "--end", "2024-12-03"]
-    result = CliRunner().invoke(main, args)
-    assert result.exit_code == 0, result.output
-    assert _stored_ids(cfg) == ["a", "b", "c", "d", "e", "x", "y"]
+    assert _backfill(1, 3).exit_code == 0
+    assert _saved(cfg) == {1: ["x"], 2: ["a", "b", "c", "d", "e", "y"]}
     assert unserved_file.read_bytes() == before
 
 
-def _strip_ids(path: Path) -> None:
-    """Rewrite a day with the old reduced schema (issue #14)."""
-    table = pq.read_table(path)
-    pq.write_table(table.drop_columns(["trade_id", "index_price", "mark_price"]), path)
+AROUND_MIDNIGHT = [_raw("a", D4 - 1), _raw("b", D4), _raw("c", D4 + 1)]
+WHOLE_3, INSTANT_4 = (D3, D4 - 1), (D4, D4)
 
 
-def test_recovery_backfill_stops_on_a_day_without_ids(cfg: DeribitConfig, serve: Serve) -> None:
-    """Without stored ids there is nothing to merge on: fail, leave the file as it is."""
-    (old_file,) = _store(cfg, [_raw("a", T0)])
-    _strip_ids(old_file)
-    before = old_file.read_bytes()
-    serve(SPLIT_INSTANT)
-    args = ["backfill", "--currency", "BTC", "--start", "2024-12-02", "--end", "2024-12-03"]
-    assert CliRunner().invoke(main, args).exit_code != 0
-    assert old_file.read_bytes() == before
+@pytest.mark.parametrize(
+    ("start", "end", "checkpoint", "ranges", "saved"),
+    [
+        (3, 4, None, [WHOLE_3, INSTANT_4], {3: ["a"], 4: ["b"]}),
+        (4, 4, None, [INSTANT_4], {4: ["b"]}),
+        (3, 4, D4, [INSTANT_4], {3: ["a"], 4: ["b"]}),
+        (3, 5, D4, [(D4, D5 - 1), (D5, D5)], {3: ["a"], 4: ["b", "c"]}),
+    ],
+)
+def test_end_instant_is_included(
+    cfg: DeribitConfig, serve: Serve, start: int, end: int, checkpoint: Any, ranges: Any, saved: Any
+) -> None:
+    if checkpoint:
+        _store(cfg, AROUND_MIDNIGHT[:2])
+        _checkpoint(cfg, save_ms=checkpoint)
+    asked = serve(AROUND_MIDNIGHT)
+    assert _backfill(start, end, "--resume").exit_code == 0
+    assert asked == ranges
+    assert (_saved(cfg), _checkpoint(cfg)) == (saved, None)
+
+
+def test_end_instant_is_included_after_a_failure(cfg: DeribitConfig, serve: Serve) -> None:
+    asked = serve(AROUND_MIDNIGHT, script=[(AROUND_MIDNIGHT[:1], False), 500])
+    assert _backfill(3, 4).exit_code != 0
+    assert (_saved(cfg), _checkpoint(cfg)) == ({3: ["a"]}, D4 - 1)
+    assert _backfill(3, 4, "--resume").exit_code == 0
+    assert asked[2:] == [WHOLE_3, INSTANT_4]
+    assert (_saved(cfg), _checkpoint(cfg)) == ({3: ["a"], 4: ["b"]}, None)
