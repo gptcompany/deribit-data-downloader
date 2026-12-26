@@ -121,6 +121,8 @@ def _checkpoint(cfg: DeribitConfig, save_ms: int | None = None) -> int | None:
 
 
 FULL, LAST_MS = ([A, B], True), ([_raw("a", D3 - 1), _raw("b", D3 - 1)], True)
+NO_ID = _raw(None, T0)
+REORDERED = dict(reversed(NO_ID.items()))  # the same row, with its keys in another order
 
 
 @pytest.mark.parametrize(
@@ -133,6 +135,7 @@ FULL, LAST_MS = ([A, B], True), ([_raw("a", D3 - 1), _raw("b", D3 - 1)], True)
         ([([_raw("a", D2 - 1)], False)], "order or range"),
         ([FULL, ([A, C], False)], "omits"),
         ([([A], True), ([A], False)], "nothing new"),
+        ([([A, NO_ID], True), ([A, REORDERED], False)], "nothing new"),
         ([FULL, FULL, ([A, B], False), ([], False)], "nothing new"),
         ([LAST_MS, LAST_MS, (LAST_MS[0], False)], "nothing new"),
         ([FULL, FULL, ([A], False)], "omits"),
@@ -141,13 +144,22 @@ FULL, LAST_MS = ([A, B], True), ([_raw("a", D3 - 1), _raw("b", D3 - 1)], True)
         ([FULL, 500], "BTC 2024-12-02.*2 distinct ids, has_more True.*Max retries"),
     ],
 )
-def test_unclosed_day_writes_nothing(
-    cfg: DeribitConfig, serve: Serve, script: list[Page], error: str
-) -> None:
+def test_unclosed_day_is_unsaved(cfg: DeribitConfig, serve: Serve, script: Any, error: str) -> None:
     serve([], script=script)
     result = _backfill(2, 3)
     assert result.exit_code != 0 and re.search(error, str(result.exception))
     assert (_saved(cfg), _checkpoint(cfg)) == ({}, None)
+
+
+def test_rows_without_id_do_not_stop_the_day(cfg: DeribitConfig, serve: Serve) -> None:
+    """A page must repeat the ids already served; the rows without one go to the queue."""
+    new, last = _raw(None, T0 + 1), _raw(None, T0 + 2)
+    pages = [([A, NO_ID], True), ([A, REORDERED, C, new], True), ([C, last], False)]
+    serve([], script=pages)
+    assert _backfill(2, 3).exit_code == 0
+    assert _saved(cfg) == {2: ["a", "c"]}
+    queued = [f.raw_data for f in DeadLetterQueue(cfg.catalog_path).load_failures("BTC")]
+    assert all(row in queued for row in (NO_ID, new, last))
 
 
 def test_failed_backfill_resumes_from_the_last_closed_day(cfg: DeribitConfig, serve: Serve) -> None:
@@ -197,9 +209,7 @@ def test_sync_closes_one_day_at_a_time(cfg: DeribitConfig, serve: Serve) -> None
 
 
 @pytest.mark.parametrize("probed_b", [{}, {"price": "bad"}])
-def test_full_instant_before_midnight_continues_after_it(
-    cfg: DeribitConfig, serve: Serve, probed_b: dict[str, Any]
-) -> None:
+def test_full_instant_continues_after_it(cfg: DeribitConfig, serve: Serve, probed_b: Any) -> None:
     ms = D3 - 2
     full = [_raw("a", ms), _raw("b", ms)]
     script = [(full, True), (full, True), ([full[0], {**full[1], **probed_b}], False)]
@@ -219,19 +229,15 @@ def test_one_valid_copy_of_a_trade_is_kept(cfg: DeribitConfig, serve: Serve, bad
     assert len(DeadLetterQueue(cfg.catalog_path).load_failures("BTC")) == 1
 
 
-def test_trades_without_id_are_logged_without_a_queue(
-    cfg: DeribitConfig, serve: Serve, caplog: pytest.LogCaptureFixture
-) -> None:
-    serve([_raw(None, T0)])
+def test_no_id_is_logged_without_a_queue(cfg: DeribitConfig, serve: Serve, caplog: Any) -> None:
+    serve([NO_ID])
     day = datetime(2024, 12, 2, tzinfo=UTC)
     with DeribitFetcher(cfg) as fetcher:
         assert list(fetcher.fetch_trades_streaming("BTC", day, day.replace(hour=23))) == []
     assert "Missing trade_id" in caplog.text
 
 
-def test_sync_keeps_trades_within_a_second_of_the_last_one(
-    cfg: DeribitConfig, serve: Serve
-) -> None:
+def test_sync_keeps_trades_within_a_second(cfg: DeribitConfig, serve: Serve) -> None:
     """F-1418: the daily run restarted one second after the last stored trade."""
     _store(cfg, [A])
     serve([A, _raw("b", T0 + 1), _raw("c", T0 + 999), _raw("d", T0 + 1000)])
