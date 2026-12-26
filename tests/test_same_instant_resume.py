@@ -49,8 +49,7 @@ SPLIT_INSTANT = [_raw(i, T0 + ms) for i, ms in (("a", 0), ("b", 1), ("c", 2), ("
 def cfg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DeribitConfig:
     """Config read from the environment, as the CLI commands do."""
     env = {"CATALOG_PATH": tmp_path / "catalog", "CHECKPOINT_DIR": tmp_path / "checkpoints"}
-    limits = {"RATE_LIMIT_DELAY": 0, "MAX_RETRIES": 1, "MAX_PAGES": 100}
-    for name, value in {**env, **limits}.items():
+    for name, value in {**env, "RATE_LIMIT_DELAY": 0, "MAX_RETRIES": 1, "MAX_PAGES": 100}.items():
         monkeypatch.setenv(f"DERIBIT_{name}", str(value))
     monkeypatch.setattr("deribit_data.fetcher.time.sleep", lambda _: None)
     monkeypatch.setattr(cli, "datetime", _Clock)
@@ -120,28 +119,34 @@ def _checkpoint(cfg: DeribitConfig, save_ms: int | None = None) -> int | None:
 
 FULL, LAST_MS = ([A, B], True), ([_raw("a", D3 - 1), _raw("b", D3 - 1)], True)
 REORDERED = dict(reversed(NO_ID.items()))  # the same row, with its keys in another order
+NEW, LAST = _raw(None, T0 + 1), _raw(None, T0 + 2)
+UNCLOSED: list[tuple[list[Page], str]] = [
+    ([([], True)], "empty page"),
+    ([FULL, ([A], None)], "has_more True.*malformed page"),
+    ([(["x"], False)], "has_more False.*malformed page"),
+    ([([C, A], False)], "has_more False.*order or range"),
+    ([(None, True)], "has_more True.*malformed page"),
+    ([([_raw("a", D2 - 1)], False)], "order or range"),
+    ([FULL, ([A, C], False)], "2 distinct ids, has_more False.*omits"),
+    ([([A], True), ([A], False)], "nothing new"),
+    ([([A, NO_ID], True), ([A, REORDERED], False)], "nothing new"),
+    ([([A, NO_ID, NO_ID], True), ([A, NO_ID, REORDERED], False)], "nothing new"),
+    ([FULL, FULL, ([A, B], False), ([], False)], "nothing new"),
+    ([LAST_MS, LAST_MS, (LAST_MS[0], False)], "nothing new"),
+    ([FULL, FULL, ([A], False)], "has_more False.*omits"),
+    ([FULL, FULL, FULL], "one millisecond"),
+    ([([_raw(str(i + n), T0 + i + n) for n in (0, 1)], True) for i in range(100)], "max_pages"),
+    ([FULL, 500], "BTC 2024-12-02.*2 distinct ids, has_more True.*Max retries"),
+]
+NO_ID_PAGES = [  # keys in another order, one more equal copy, only such rows, all in one instant
+    ([([A, NO_ID], True), ([A, REORDERED, C, NEW], True), ([C, LAST], False)], ["a", "c"]),
+    ([([A, C, NEW], True), ([C, NEW, NEW], False)], ["a", "c"]),
+    ([([NO_ID, NEW], True), ([NEW, LAST], True), ([LAST, _raw("d", T0 + 3)], False)], ["d"]),
+    ([*[([NO_ID, NO_ID], True)] * 2, ([NO_ID, NO_ID], False), ([C], False)], ["c"]),
+]
 
 
-@pytest.mark.parametrize(
-    ("script", "error"),
-    [
-        ([([], True)], "empty page"),
-        ([FULL, ([A], None)], "has_more True.*malformed page"),
-        ([(["x"], False)], "has_more False.*malformed page"),
-        ([([C, A], False)], "has_more False.*order or range"),
-        ([(None, True)], "has_more True.*malformed page"),
-        ([([_raw("a", D2 - 1)], False)], "order or range"),
-        ([FULL, ([A, C], False)], "2 distinct ids, has_more False.*omits"),
-        ([([A], True), ([A], False)], "nothing new"),
-        ([([A, NO_ID], True), ([A, REORDERED], False)], "nothing new"),
-        ([FULL, FULL, ([A, B], False), ([], False)], "nothing new"),
-        ([LAST_MS, LAST_MS, (LAST_MS[0], False)], "nothing new"),
-        ([FULL, FULL, ([A], False)], "has_more False.*omits"),
-        ([FULL, FULL, FULL], "one millisecond"),
-        ([([_raw(str(i + n), T0 + i + n) for n in (0, 1)], True) for i in range(100)], "max_pages"),
-        ([FULL, 500], "BTC 2024-12-02.*2 distinct ids, has_more True.*Max retries"),
-    ],
-)
+@pytest.mark.parametrize(("script", "error"), UNCLOSED)
 def test_unclosed_day_is_unsaved(cfg: DeribitConfig, serve: Serve, script: Any, error: str) -> None:
     serve([], script=script)
     result = _backfill(2, 3)
@@ -149,14 +154,14 @@ def test_unclosed_day_is_unsaved(cfg: DeribitConfig, serve: Serve, script: Any, 
     assert (_saved(cfg), _checkpoint(cfg)) == ({}, None)
 
 
-def test_rows_without_id_do_not_stop_the_day(cfg: DeribitConfig, serve: Serve) -> None:
-    """A page must repeat the ids already served; the rows without one go to the queue."""
-    new, last = _raw(None, T0 + 1), _raw(None, T0 + 2)
-    serve([], script=[([A, NO_ID], True), ([A, REORDERED, C, new], True), ([C, last], False)])
+@pytest.mark.parametrize(("script", "saved"), NO_ID_PAGES)
+def test_no_id_never_stops_a_day(cfg: DeribitConfig, serve: Serve, script: Any, saved: Any) -> None:
+    """A page must repeat the ids already served; the rows without one all go to the queue."""
+    serve([], script=script)
     assert _backfill(2, 3).exit_code == 0
-    assert _saved(cfg) == {2: ["a", "c"]}
+    assert _saved(cfg) == {2: saved}
     queued = [f.raw_data for f in DeadLetterQueue(cfg.catalog_path).load_failures("BTC")]
-    assert all(row in queued for row in (NO_ID, new, last))
+    assert queued == [row for page, _ in script for row in page if "trade_id" not in row]
 
 
 def test_failed_backfill_resumes_from_the_last_closed_day(cfg: DeribitConfig, serve: Serve) -> None:
@@ -207,12 +212,11 @@ def test_sync_closes_one_day_at_a_time(cfg: DeribitConfig, serve: Serve) -> None
 
 @pytest.mark.parametrize("probed_b", [{}, {"price": "bad"}])
 def test_full_instant_continues_after_it(cfg: DeribitConfig, serve: Serve, probed_b: Any) -> None:
-    ms = D3 - 2
-    full = [_raw("a", ms), _raw("b", ms)]
+    full = [_raw("a", D3 - 2), _raw("b", D3 - 2)]
     script = [(full, True), (full, True), ([full[0], {**full[1], **probed_b}], False)]
-    asked = serve([*full, _raw("c", ms + 1), _raw("d", D3)], script=script)
+    asked = serve([*full, _raw("c", D3 - 1), _raw("d", D3)], script=script)
     assert _backfill(2, 4).exit_code == 0
-    assert asked[2:4] == [(ms, ms), (ms + 1, D3 - 1)]
+    assert asked[2:4] == [(D3 - 2, D3 - 2), (D3 - 1, D3 - 1)]
     assert _saved(cfg) == {2: ["a", "b", "c"], 3: ["d"]}
 
 
@@ -275,20 +279,17 @@ def test_recovery_backfill_only_adds(cfg: DeribitConfig, serve: Serve) -> None:
 
 AROUND_MIDNIGHT = [_raw("a", D4 - 1), _raw("b", D4), _raw("c", D4 + 1)]
 WHOLE_3, INSTANT_4 = (D3, D4 - 1), (D4, D4)
+ENDS = [  # start, end, checkpoint, ranges asked, ids saved
+    (3, 4, None, [WHOLE_3, INSTANT_4], {3: ["a"], 4: ["b"]}),
+    (4, 4, None, [INSTANT_4], {4: ["b"]}),
+    (3, 4, D4, [INSTANT_4], {3: ["a"], 4: ["b"]}),
+    (3, 5, D4, [(D4, D5 - 1), (D5, D5)], {3: ["a"], 4: ["b", "c"]}),
+]
 
 
-@pytest.mark.parametrize(
-    ("start", "end", "checkpoint", "ranges", "saved"),
-    [
-        (3, 4, None, [WHOLE_3, INSTANT_4], {3: ["a"], 4: ["b"]}),
-        (4, 4, None, [INSTANT_4], {4: ["b"]}),
-        (3, 4, D4, [INSTANT_4], {3: ["a"], 4: ["b"]}),
-        (3, 5, D4, [(D4, D5 - 1), (D5, D5)], {3: ["a"], 4: ["b", "c"]}),
-    ],
-)
-def test_end_instant_is_included(
-    cfg: DeribitConfig, serve: Serve, start: int, end: int, checkpoint: Any, ranges: Any, saved: Any
-) -> None:
+@pytest.mark.parametrize("case", ENDS)
+def test_end_instant_is_included(cfg: DeribitConfig, serve: Serve, case: Any) -> None:
+    start, end, checkpoint, ranges, saved = case
     if checkpoint:
         _store(cfg, AROUND_MIDNIGHT[:2])
         _checkpoint(cfg, save_ms=checkpoint)
